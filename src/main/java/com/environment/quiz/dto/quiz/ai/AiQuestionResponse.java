@@ -8,4 +8,6 @@ public record AiQuestionResponse(
         String correctAnswer,
         String explanation,
         String hint
-) {}
+) {
+
+}

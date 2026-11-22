@@ -1,6 +1,8 @@
 package com.environment.quiz.controller;
 
 import com.environment.quiz.dto.dashboard.AdminStatsResponse;
+import com.environment.quiz.dto.dashboard.AdminUserResponse;
+import com.environment.quiz.dto.dashboard.GlobalTopicStats;
 import com.environment.quiz.entity.Topic;
 import com.environment.quiz.service.user.AdminService;
 import jakarta.validation.constraints.NotBlank;
@@ -40,9 +42,24 @@ public class AdminController {
         return ResponseEntity.noContent().build();
     }
 
+    @GetMapping("/users")
+    public ResponseEntity<List<AdminUserResponse>> getAllUsers() {
+        return ResponseEntity.ok(adminService.getAllUsers());
+    }
+
+    @DeleteMapping("/users/{id}")
+    public ResponseEntity<Void> deleteUser(@PathVariable Long id) {
+        adminService.deleteUser(id);
+        return ResponseEntity.noContent().build();
+    }
+
+    @GetMapping("/topics/stats")
+    public ResponseEntity<List<GlobalTopicStats>> getGlobalTopicStats() {
+        return ResponseEntity.ok(adminService.getGlobalTopicStats());
+    }
+
     public record CreateTopicRequest(
-            @NotBlank(message = "Topic name is required")
-            String name,
+            @NotBlank(message = "Topic name is required") String name,
             String description
     ) {}
 }

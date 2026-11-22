@@ -21,8 +21,7 @@ import java.util.Map;
  * Loads the environmental facts knowledge base into the (in-memory) VectorStore
  * once at application startup, so QuizAIService/EnvironmentalKnowledgeRetriever
  * can perform RAG similarity search against it. The store is rebuilt fresh on
- * every restart — acceptable for an academic project; swapping in a persistent
- * VectorStore implementation later would remove that limitation.
+ * every restart.
  */
 @Component
 @RequiredArgsConstructor
@@ -47,7 +46,7 @@ public class EnvironmentalKnowledgeLoader implements ApplicationRunner {
         List<Document> documents = splitIntoSections(resource);
 
         if (documents.isEmpty()) {
-            log.warn("RAG knowledge base file was empty — no documents to embed.");
+            log.warn("RAG knowledge base file was empty - no documents to embed.");
             return;
         }
 
@@ -55,10 +54,10 @@ public class EnvironmentalKnowledgeLoader implements ApplicationRunner {
             vectorStore.add(documents);
             log.info("Loaded {} environmental knowledge sections into the vector store for RAG.", documents.size());
         } catch (Exception ex) {
-            // Most likely cause: missing/invalid OPENAI_API_KEY for the embedding model.
-            // Don't crash the whole app over this — quiz generation just runs without RAG grounding.
-            log.error("Failed to embed RAG knowledge base — quiz generation will continue without grounding "
-                    + "context. Check that OPENAI_API_KEY is set. Cause: {}", ex.getMessage());
+            // Passing the exception itself prints the full stack trace, which shows
+            // exactly which client class and URL produced the error (404, 401, 429, ...).
+            log.error("Failed to embed RAG knowledge base - quiz generation will continue without grounding "
+                    + "context. Check OPENAI_API_KEY, account credits and the embedding base URL.", ex);
         }
     }
 

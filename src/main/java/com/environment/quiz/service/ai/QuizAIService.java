@@ -1,5 +1,6 @@
 package com.environment.quiz.service.ai;
 
+import com.environment.quiz.dto.quiz.ai.AiQuestionResponse;
 import com.environment.quiz.dto.quiz.ai.AiQuizResponse;
 import com.environment.quiz.dto.quiz.ai.AiSingleQuestionResponse;
 import com.environment.quiz.exception.InvalidAiOutputException;
@@ -8,14 +9,31 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Supplier;
 
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class QuizAIService {
 
-    private static final int MAX_ATTEMPTS = 2;
+    private static final int MAX_ATTEMPTS = 3;
+
+    /** Max questions requested per model call. Keeps each response well under the output token limit. */
+    private static final int BATCH_SIZE = 5;
+
+    /**
+     * Safety limits so a runaway/oversized AI answer is retried instead of failing the DB insert.
+     * They are deliberately within the old column sizes (500/1000/300/300). After you widen the
+     * columns (widen_columns.sql) you may raise them.
+     */
+    private static final int MAX_QUESTION_CHARS = 450;
+    private static final int MAX_EXPLANATION_CHARS = 900;
+    private static final int MAX_HINT_CHARS = 280;
+    private static final int MAX_OPTION_CHARS = 280;
 
     private final ChatClient chatClient;
     private final PromptService promptService;
@@ -25,44 +43,81 @@ public class QuizAIService {
     public AiQuizResponse generateQuiz(String topic, String difficulty, int numberOfQuestions,
                                        String questionType, String language) {
 
-        // RAG: pull relevant grounding context for this topic before building the prompt.
-        // Returns "" (never throws) if nothing relevant is found or retrieval fails.
+        // RAG context is fetched once and reused for every batch.
         String retrievedContext = knowledgeRetriever.retrieveContext(topic);
 
         String systemPrompt = promptService.buildSystemPrompt();
-        String userPrompt = promptService.buildUserPrompt(
-                topic, difficulty, numberOfQuestions, questionType, language, retrievedContext);
 
-        InvalidAiOutputException lastFailure = null;
+        List<AiQuestionResponse> allQuestions = new ArrayList<>();
+        String title = null;
+        String quizTopic = topic;
+        String quizDifficulty = difficulty;
 
-        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        // Questions already accepted (normalized), used to drop repeats across batches.
+        Set<String> seen = new HashSet<>();
+        int maxCalls = (int) Math.ceil(numberOfQuestions / (double) BATCH_SIZE) + 3;
+        int calls = 0;
+
+        while (allQuestions.size() < numberOfQuestions) {
+            if (++calls > maxCalls) {
+                throw new InvalidAiOutputException("AI could not produce enough unique questions for topic '"
+                        + topic + "' (" + allQuestions.size() + "/" + numberOfQuestions + ")");
+            }
+
+            int remaining = numberOfQuestions - allQuestions.size();
+            int batchCount = Math.min(BATCH_SIZE, remaining);
+
+            String userPrompt = promptService.buildUserPrompt(
+                    topic, difficulty, batchCount, questionType, language, retrievedContext);
+
+            // Ask the model not to repeat questions from earlier batches.
+            if (!allQuestions.isEmpty()) {
+                userPrompt += "\n\nDo NOT repeat or rephrase any of these already generated questions:\n"
+                        + buildExistingList(allQuestions);
+            }
+
+            final String finalUserPrompt = userPrompt;
             long start = System.currentTimeMillis();
 
-            AiQuizResponse response = chatClient.prompt()
-                    .system(systemPrompt)
-                    .user(userPrompt)
-                    .call()
-                    .entity(AiQuizResponse.class);
+            AiQuizResponse batch = callWithRetry(
+                    "quiz batch (" + batchCount + " questions)", topic,
+                    () -> {
+                        AiQuizResponse r = chatClient.prompt()
+                                .system(systemPrompt)
+                                .user(finalUserPrompt)
+                                .call()
+                                .entity(AiQuizResponse.class);
+                        aiQuizValidator.validate(r, batchCount);
+                        checkFieldLengths(r);
+                        return r;
+                    });
 
-            long durationMs = System.currentTimeMillis() - start;
-
-            try {
-                aiQuizValidator.validate(response, numberOfQuestions);
-                log.info("AI quiz generation succeeded on attempt {} in {} ms for topic '{}' (RAG context used: {})",
-                        attempt, durationMs, topic, !retrievedContext.isBlank());
-                return response;
-            } catch (InvalidAiOutputException ex) {
-                lastFailure = ex;
-                log.warn("AI quiz generation attempt {} failed validation for topic '{}': {}",
-                        attempt, topic, ex.getMessage());
+            if (title == null) {
+                title = batch.title();
+                if (batch.topic() != null) quizTopic = batch.topic();
+                if (batch.difficulty() != null) quizDifficulty = batch.difficulty();
             }
+
+            int skipped = 0;
+            for (AiQuestionResponse q : batch.questions()) {
+                if (allQuestions.size() >= numberOfQuestions) break;
+                if (seen.add(normalize(q.question()))) {
+                    allQuestions.add(q);
+                } else {
+                    skipped++;
+                }
+            }
+
+            log.info("Batch of {} done in {} ms for topic '{}' ({}/{} questions, {} duplicate(s) skipped, RAG context used: {})",
+                    batchCount, System.currentTimeMillis() - start, topic,
+                    allQuestions.size(), numberOfQuestions, skipped, !retrievedContext.isBlank());
         }
 
-        log.error("AI quiz generation failed after {} attempts for topic '{}'", MAX_ATTEMPTS, topic);
-        throw new InvalidAiOutputException(
-                "AI failed to generate a valid quiz after " + MAX_ATTEMPTS + " attempts. Last error: "
-                        + (lastFailure != null ? lastFailure.getMessage() : "unknown"));
+        AiQuizResponse merged = new AiQuizResponse(title, quizTopic, quizDifficulty, allQuestions);
+        aiQuizValidator.validate(merged, numberOfQuestions);
+        return merged;
     }
+
     public AiSingleQuestionResponse regenerateSingleQuestion(String topic, String difficulty,
                                                              String questionType, String language,
                                                              List<String> existingQuestionTexts) {
@@ -72,27 +127,92 @@ public class QuizAIService {
         String userPrompt = promptService.buildSingleQuestionPrompt(
                 topic, difficulty, questionType, language, existingQuestionTexts, retrievedContext);
 
-        InvalidAiOutputException lastFailure = null;
-
-        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-            AiSingleQuestionResponse response = chatClient.prompt()
+        return callWithRetry("single question", topic, () -> {
+            AiSingleQuestionResponse r = chatClient.prompt()
                     .system(systemPrompt)
                     .user(userPrompt)
                     .call()
                     .entity(AiSingleQuestionResponse.class);
+            aiQuizValidator.validateSingleQuestionPublic(r);
+            return r;
+        });
+    }
 
+    /**
+     * Runs the model call up to MAX_ATTEMPTS times. Retries on validation failures AND on
+     * JSON parse / truncation failures. Provider errors (401, 429 no credits, etc.) are NOT
+     * retried and propagate immediately.
+     */
+    private <T> T callWithRetry(String what, String topic, Supplier<T> call) {
+        InvalidAiOutputException lastFailure = null;
+
+        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             try {
-                aiQuizValidator.validateSingleQuestionPublic(response);
-                log.info("Regenerated single question succeeded on attempt {} for topic '{}'", attempt, topic);
-                return response;
+                return call.get();
             } catch (InvalidAiOutputException ex) {
                 lastFailure = ex;
-                log.warn("Question regeneration attempt {} failed validation: {}", attempt, ex.getMessage());
+                log.warn("Attempt {}/{} for {} failed validation (topic '{}'): {}",
+                        attempt, MAX_ATTEMPTS, what, topic, ex.getMessage());
+            } catch (RuntimeException ex) {
+                if (!isJsonParseFailure(ex)) {
+                    throw ex; // provider/network error: don't burn retries
+                }
+                lastFailure = new InvalidAiOutputException("Unparseable or truncated AI response: " + ex.getMessage());
+                log.warn("Attempt {}/{} for {} returned unparseable JSON (topic '{}'): {}",
+                        attempt, MAX_ATTEMPTS, what, topic, ex.getMessage());
             }
         }
 
+        log.error("AI generation of {} failed after {} attempts for topic '{}'", what, MAX_ATTEMPTS, topic);
         throw new InvalidAiOutputException(
-                "AI failed to regenerate a valid question after " + MAX_ATTEMPTS + " attempts. Last error: "
+                "AI failed to generate a valid " + what + " after " + MAX_ATTEMPTS + " attempts. Last error: "
                         + (lastFailure != null ? lastFailure.getMessage() : "unknown"));
+    }
+
+    /** Works with both Jackson 2 (com.fasterxml.jackson) and Jackson 3 (tools.jackson). */
+    private boolean isJsonParseFailure(Throwable t) {
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            String name = c.getClass().getName();
+            if (name.startsWith("tools.jackson.") || name.startsWith("com.fasterxml.jackson.")) {
+                return true;
+            }
+            if (c.getCause() == c) break;
+        }
+        return false;
+    }
+
+    private void checkFieldLengths(AiQuizResponse r) {
+        if (r == null || r.questions() == null) return;
+        for (AiQuestionResponse q : r.questions()) {
+            requireMax("question", q.question(), MAX_QUESTION_CHARS);
+            requireMax("explanation", q.explanation(), MAX_EXPLANATION_CHARS);
+            requireMax("hint", q.hint(), MAX_HINT_CHARS);
+            if (q.options() != null) {
+                for (String option : q.options()) {
+                    requireMax("option", option, MAX_OPTION_CHARS);
+                }
+            }
+        }
+    }
+
+    private void requireMax(String field, String value, int max) {
+        if (value != null && value.length() > max) {
+            throw new InvalidAiOutputException(
+                    "AI " + field + " too long (" + value.length() + " chars, max " + max + ")");
+        }
+    }
+
+    /** Lowercase and strip everything except letters/digits so trivial wording/punctuation changes still match. */
+    private String normalize(String text) {
+        if (text == null) return "";
+        return text.toLowerCase().replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
+    }
+
+    private String buildExistingList(List<AiQuestionResponse> questions) {
+        StringBuilder sb = new StringBuilder();
+        for (AiQuestionResponse q : questions) {
+            sb.append("- ").append(q.question()).append("\n");
+        }
+        return sb.toString();
     }
 }
