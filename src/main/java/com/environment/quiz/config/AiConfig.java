@@ -18,7 +18,7 @@ public class AiConfig {
     }
 
     /**
-     * In-memory vector store. The EmbeddingModel is now the local one that
+     * In-memory vector store. The EmbeddingModel is the local ONNX model that
      * Spring AI creates from spring.ai.model.embedding=transformers,
      * so no OpenAI key is needed.
      */

@@ -15,38 +15,34 @@ import java.util.stream.Collectors;
 @Slf4j
 public class EnvironmentalKnowledgeRetriever {
 
-    private static final int TOP_K = 3;
-    private static final double SIMILARITY_THRESHOLD = 0.5;
+    private static final int TOP_K = 4;
+    private static final double SIMILARITY_THRESHOLD = 0.45;
 
     private final VectorStore vectorStore;
 
-    /**
-     * Retrieves the most relevant environmental fact chunks for the given topic,
-     * to be injected into the generation prompt as grounding context. Returns an
-     * empty string (never throws) if retrieval fails or finds nothing — quiz
-     * generation should always be able to proceed without RAG in the worst case.
-     */
+    /** Returns grounding text for the topic, or "" if nothing relevant is found. Never throws. */
     public String retrieveContext(String topic) {
         try {
             List<Document> results = vectorStore.similaritySearch(
                     SearchRequest.builder()
-                            .query(topic)
+                            .query("Facts about " + topic)
                             .topK(TOP_K)
                             .similarityThreshold(SIMILARITY_THRESHOLD)
                             .build());
 
             if (results == null || results.isEmpty()) {
-                log.info("No RAG context found for topic '{}' — generating without grounding.", topic);
+                log.info("No RAG context found for topic '{}'", topic);
                 return "";
             }
 
+            log.info("RAG found {} chunks for topic '{}'", results.size(), topic);
             return results.stream()
-                    .map(Document::getText)
+                    .map(d -> "[Source: " + d.getMetadata().getOrDefault("source", "knowledge base") + "]\n"
+                            + d.getText())
                     .collect(Collectors.joining("\n\n"));
 
         } catch (Exception ex) {
-            log.warn("RAG retrieval failed for topic '{}', continuing without grounding context: {}",
-                    topic, ex.getMessage());
+            log.warn("RAG retrieval failed for topic '{}': {}", topic, ex.getMessage());
             return "";
         }
     }
