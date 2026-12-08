@@ -1,5 +1,6 @@
 package com.environment.quiz.service.ai;
 
+import com.environment.quiz.dto.quiz.ai.AiCaseStudyResponse;
 import com.environment.quiz.dto.quiz.ai.AiQuestionResponse;
 import com.environment.quiz.dto.quiz.ai.AiQuizResponse;
 import com.environment.quiz.dto.quiz.ai.AiSingleQuestionResponse;
@@ -15,6 +16,7 @@ public class AiQuizValidator {
 
     private static final int REQUIRED_OPTION_COUNT = 4;
     private static final int MIN_QUESTION_LENGTH = 10;
+    private static final int MIN_CASE_STUDY_LENGTH = 900; // roughly 150 words
 
     public void validate(AiQuizResponse response, int expectedQuestionCount) {
         if (response == null) {
@@ -119,5 +121,17 @@ public class AiQuizValidator {
         if (response.explanation() == null || response.explanation().isBlank()) {
             throw new InvalidAiOutputException("Missing explanation for regenerated question");
         }
+    }
+
+    public void validateCaseStudy(AiCaseStudyResponse response, int expectedQuestionCount) {
+        if (response == null) {
+            throw new InvalidAiOutputException("AI returned no case study");
+        }
+        String caseStudy = response.caseStudy();
+        if (caseStudy == null || caseStudy.trim().length() < MIN_CASE_STUDY_LENGTH) {
+            throw new InvalidAiOutputException("Case study text is missing or too short");
+        }
+        validate(new AiQuizResponse(response.title(), response.topic(), null, response.questions()),
+                expectedQuestionCount);
     }
 }

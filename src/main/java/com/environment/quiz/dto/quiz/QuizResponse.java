@@ -10,6 +10,7 @@ public record QuizResponse(
         String difficulty,
         String questionType,
         int numberOfQuestions,
+        String caseStudy, // null for normal quizzes
         List<QuestionResponse> questions,
         LocalDateTime createdAt
 ) {}

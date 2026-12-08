@@ -37,11 +37,11 @@ public class QuizAssistanceService {
                 """;
 
         String userPrompt = """
-                Question: %s
+                %sQuestion: %s
                 Options: %s
 
                 Provide a hint only. Do not state or imply which option is correct.
-                """.formatted(question.getQuestionText(), formatOptions(question));
+                """.formatted(caseContext(question), question.getQuestionText(), formatOptions(question));
 
         String hint = chatClient.prompt()
                 .system(systemPrompt)
@@ -87,7 +87,7 @@ public class QuizAssistanceService {
                 """;
 
         String userPrompt = """
-                Question: %s
+                %sQuestion: %s
                 Correct answer: %s
                 User's selected answer: %s
 
@@ -96,6 +96,7 @@ public class QuizAssistanceService {
                 2. If the user's answer was different, briefly why it's incorrect.
                 Include relevant environmental context.
                 """.formatted(
+                caseContext(question),
                 question.getQuestionText(),
                 correctOption.getOptionText(),
                 selectedOptionText != null ? selectedOptionText : "(skipped)"
@@ -109,6 +110,14 @@ public class QuizAssistanceService {
 
         log.info("Generated on-demand explanation for question {}", questionId);
         return explanation;
+    }
+
+    /** For case-study questions, include the case text so hints/explanations stay on topic. */
+    private String caseContext(Question question) {
+        String caseStudy = question.getQuiz() != null ? question.getQuiz().getCaseStudy() : null;
+        return (caseStudy == null || caseStudy.isBlank())
+                ? ""
+                : "Case study:\n" + caseStudy + "\n\n";
     }
 
     private String formatOptions(Question question) {

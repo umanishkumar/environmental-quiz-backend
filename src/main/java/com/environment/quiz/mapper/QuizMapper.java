@@ -16,6 +16,7 @@ public class QuizMapper {
         List<QuestionResponse> questionResponses = quiz.getQuestions().stream()
                 .map(q -> new QuestionResponse(
                         q.getId(),
+                        q.getScenario(),
                         q.getQuestionText(),
                         q.getOptions().stream()
                                 .map(o -> new QuestionOptionResponse(o.getId(), o.getOptionText()))
@@ -28,8 +29,9 @@ public class QuizMapper {
                 quiz.getTitle(),
                 quiz.getTopic().getName(),
                 quiz.getDifficulty().name(),
-                quiz.getQuestionType().name(),
+                quiz.getCaseStudy() != null ? "CASE_STUDY" : quiz.getQuestionType().name(),
                 quiz.getNumberOfQuestions(),
+                quiz.getCaseStudy(),
                 questionResponses,
                 quiz.getCreatedAt()
         );

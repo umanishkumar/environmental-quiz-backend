@@ -10,10 +10,16 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import com.environment.quiz.dto.quiz.QuizGenerationRequest;
+import com.environment.quiz.dto.quiz.ai.AiCaseStudyResponse;
 import com.environment.quiz.dto.quiz.ai.AiQuestionResponse;
+import com.environment.quiz.dto.quiz.ai.GuardVerdict;
+import com.environment.quiz.service.ai.EnvironmentGuardService;
+import com.environment.quiz.service.document.DocumentTextExtractor;
+import org.springframework.web.multipart.MultipartFile;
 import com.environment.quiz.dto.quiz.ai.AiQuizResponse;
 import com.environment.quiz.service.ai.QuizAIService;
 import java.util.List;
+import com.environment.quiz.entity.Quiz;
 
 @Service
 @RequiredArgsConstructor
@@ -25,6 +31,8 @@ public class QuizService {
     private final TopicRepository topicRepository;
     private final UserRepository userRepository;
     private final QuizMapper quizMapper;
+    private final EnvironmentGuardService environmentGuard;
+    private final DocumentTextExtractor documentTextExtractor;
 
     /**
      * Manual quiz creation for testing persistence before AI is wired in (Phase 12).
@@ -109,33 +117,85 @@ public class QuizService {
         User user = currentUserProvider.getCurrentUser();
 
         Quiz.Difficulty difficulty = parseDifficulty(request.difficulty());
-        Quiz.QuestionType questionType = parseQuestionType(request.questionType());
-        String language = (request.language() == null || request.language().isBlank())
-                ? "English" : request.language();
+        boolean caseStudy = isCaseStudy(request.questionType());
+        String language = resolveLanguage(request.language());
+        String topicName = request.topic().trim();
 
-        AiQuizResponse aiResponse = quizAIService.generateQuiz(
-                request.topic(),
-                difficulty.name(),
-                request.numberOfQuestions(),
-                questionType.name(),
-                language
-        );
+        // Only environment-related topics may be generated (blocks random "Other" input).
+        environmentGuard.verifyTopic(topicName);
 
-        Topic topic = topicRepository.findByNameIgnoreCase(request.topic())
+        if (caseStudy) {
+            AiCaseStudyResponse ai = quizAIService.generateCaseStudy(topicName, difficulty.name(), language);
+            return persistQuiz(user, topicName, difficulty, language,
+                    ai.title(), ai.caseStudy(), ai.questions());
+        }
+
+        parseQuestionType(request.questionType());
+        AiQuizResponse ai = quizAIService.generateQuiz(
+                topicName, difficulty.name(), request.numberOfQuestions(),
+                Quiz.QuestionType.MCQ.name(), language);
+        return persistQuiz(user, topicName, difficulty, language, ai.title(), null, ai.questions());
+    }
+
+    /** Upload a document -> verify it is environmental -> generate MCQs or a case study from it. */
+    @Transactional
+    public QuizResponse generateQuizFromDocument(MultipartFile file, String difficultyText,
+                                                 int numberOfQuestions, String questionTypeText,
+                                                 String languageText) {
+        User user = currentUserProvider.getCurrentUser();
+
+        Quiz.Difficulty difficulty = parseDifficulty(difficultyText);
+        boolean caseStudy = isCaseStudy(questionTypeText);
+        if (!caseStudy) {
+            parseQuestionType(questionTypeText);
+            if (numberOfQuestions < 1 || numberOfQuestions > 20) {
+                throw new IllegalArgumentException("Number of questions must be between 1 and 20.");
+            }
+        }
+        String language = resolveLanguage(languageText);
+
+        String text = documentTextExtractor.extract(file);
+        GuardVerdict verdict = environmentGuard.verifyDocument(text);
+
+        String topicName = truncate(
+                verdict.topicLabel() != null && !verdict.topicLabel().isBlank()
+                        ? verdict.topicLabel().trim()
+                        : fileNameWithoutExtension(file.getOriginalFilename()),
+                100);
+
+        if (caseStudy) {
+            AiCaseStudyResponse ai = quizAIService.generateCaseStudyFromDocument(
+                    topicName, text, difficulty.name(), language);
+            return persistQuiz(user, topicName, difficulty, language,
+                    ai.title(), ai.caseStudy(), ai.questions());
+        }
+
+        AiQuizResponse ai = quizAIService.generateQuizFromDocument(
+                topicName, text, difficulty.name(), numberOfQuestions, language);
+        return persistQuiz(user, topicName, difficulty, language, ai.title(), null, ai.questions());
+    }
+
+    /** Builds and saves the Quiz entity (shared by topic, document and case-study generation). */
+    private QuizResponse persistQuiz(User user, String topicName, Quiz.Difficulty difficulty,
+                                     String language, String aiTitle, String caseStudyText,
+                                     List<AiQuestionResponse> aiQuestions) {
+
+        Topic topic = topicRepository.findByNameIgnoreCase(topicName)
                 .orElseGet(() -> topicRepository.save(
-                        Topic.builder().name(request.topic()).predefined(false).build()));
+                        Topic.builder().name(topicName).predefined(false).build()));
 
         Quiz quiz = Quiz.builder()
-                .title(aiResponse.title() != null ? aiResponse.title() : request.topic() + " Quiz")
+                .title(truncate(aiTitle != null && !aiTitle.isBlank() ? aiTitle : topicName + " Quiz", 150))
                 .user(user)
                 .topic(topic)
                 .difficulty(difficulty)
-                .questionType(questionType)
+                .questionType(Quiz.QuestionType.MCQ) // case-study quizzes are MCQs linked to one case
                 .language(language)
-                .numberOfQuestions(aiResponse.questions().size())
+                .numberOfQuestions(aiQuestions.size())
+                .caseStudy(caseStudyText)
                 .build();
 
-        for (AiQuestionResponse aiQuestion : aiResponse.questions()) {
+        for (AiQuestionResponse aiQuestion : aiQuestions) {
             Question question = Question.builder()
                     .quiz(quiz)
                     .questionText(aiQuestion.question())
@@ -160,6 +220,27 @@ public class QuizService {
         return quizMapper.toQuizResponse(saved);
     }
 
+    /** CASE_STUDY is the new mode; CASE_BASED is the old name and now maps to the same thing. */
+    private boolean isCaseStudy(String questionType) {
+        if (questionType == null) return false;
+        String t = questionType.trim();
+        return t.equalsIgnoreCase("CASE_STUDY") || t.equalsIgnoreCase("CASE_BASED");
+    }
+
+    private String resolveLanguage(String language) {
+        return (language == null || language.isBlank()) ? "English" : language;
+    }
+
+    private String truncate(String text, int max) {
+        return text.length() <= max ? text : text.substring(0, max).trim();
+    }
+
+    private String fileNameWithoutExtension(String name) {
+        if (name == null || name.isBlank()) return "Uploaded Document";
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
+    }
+
     private Quiz.Difficulty parseDifficulty(String difficulty) {
         try {
             return Quiz.Difficulty.valueOf(difficulty.toUpperCase());
@@ -172,7 +253,7 @@ public class QuizService {
         try {
             return Quiz.QuestionType.valueOf(questionType.toUpperCase());
         } catch (IllegalArgumentException | NullPointerException ex) {
-            throw new IllegalArgumentException("Invalid question type: " + questionType + ". Only MCQ is supported.");
+            throw new IllegalArgumentException("Invalid question type: " + questionType + ". Must be MCQ or CASE_STUDY.");
         }
     }
     @Transactional
@@ -184,6 +265,11 @@ public class QuizService {
 
         if (!quiz.getUser().getId().equals(user.getId())) {
             throw new ResourceNotFoundException("Quiz not found with id: " + quizId);
+        }
+
+        if (quiz.getCaseStudy() != null) {
+            throw new IllegalArgumentException(
+                    "Single-question regeneration is not supported for case-study quizzes. Regenerate the whole quiz instead.");
         }
 
         Question questionToReplace = quiz.getQuestions().stream()
@@ -241,7 +327,7 @@ public class QuizService {
                 existingQuiz.getTopic().getName(),
                 existingQuiz.getDifficulty().name(),
                 existingQuiz.getNumberOfQuestions(),
-                existingQuiz.getQuestionType().name(),
+                existingQuiz.getCaseStudy() != null ? "CASE_STUDY" : existingQuiz.getQuestionType().name(),
                 existingQuiz.getLanguage()
         );
 

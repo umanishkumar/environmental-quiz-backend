@@ -49,6 +49,10 @@ public class Quiz {
     @Column(name = "number_of_questions", nullable = false)
     private Integer numberOfQuestions;
 
+    /** Long case-study text. Null for normal quizzes; set when all questions belong to one case. */
+    @Column(name = "case_study", columnDefinition = "TEXT")
+    private String caseStudy;
+
     @OneToMany(mappedBy = "quiz", cascade = CascadeType.ALL, orphanRemoval = true)
     @Builder.Default
     private List<Question> questions = new ArrayList<>();
@@ -66,6 +70,7 @@ public class Quiz {
     }
 
     public enum QuestionType {
-        MCQ
+        MCQ,
+        CASE_BASED // legacy: old per-question case quizzes already saved in the database
     }
 }

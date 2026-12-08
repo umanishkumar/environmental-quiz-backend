@@ -27,6 +27,10 @@ public class Question {
     @JoinColumn(name = "quiz_id", nullable = false)
     private Quiz quiz;
 
+    /** Short real-world case shown above the question. Null for plain MCQ questions. */
+    @Column(columnDefinition = "TEXT")
+    private String scenario;
+
     @Column(nullable = false, length = 500)
     private String questionText;
 

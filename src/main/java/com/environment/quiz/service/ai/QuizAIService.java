@@ -1,5 +1,6 @@
 package com.environment.quiz.service.ai;
 
+import com.environment.quiz.dto.quiz.ai.AiCaseStudyResponse;
 import com.environment.quiz.dto.quiz.ai.AiQuestionResponse;
 import com.environment.quiz.dto.quiz.ai.AiQuizResponse;
 import com.environment.quiz.dto.quiz.ai.AiSingleQuestionResponse;
@@ -13,6 +14,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 
 @Service
@@ -24,6 +26,10 @@ public class QuizAIService {
 
     /** Max questions requested per model call. Keeps each response well under the output token limit. */
     private static final int BATCH_SIZE = 5;
+
+    /** A case study always comes with exactly this many linked questions. */
+    public static final int CASE_STUDY_QUESTION_COUNT = 5;
+    private static final int MAX_CASE_STUDY_CHARS = 5000;
 
     /**
      * Safety limits so a runaway/oversized AI answer is retried instead of failing the DB insert.
@@ -46,7 +52,60 @@ public class QuizAIService {
         // RAG context is fetched once and reused for every batch.
         String retrievedContext = knowledgeRetriever.retrieveContext(topic);
 
-        String systemPrompt = promptService.buildSystemPrompt();
+        return generateInBatches(topic, difficulty, numberOfQuestions,
+                promptService.buildSystemPrompt(),
+                batchCount -> promptService.buildUserPrompt(
+                        topic, difficulty, batchCount, questionType, language, retrievedContext),
+                !retrievedContext.isBlank());
+    }
+
+    /** MCQs generated only from the text of an uploaded (already verified) document. */
+    public AiQuizResponse generateQuizFromDocument(String topicLabel, String documentText, String difficulty,
+                                                   int numberOfQuestions, String language) {
+        return generateInBatches(topicLabel, difficulty, numberOfQuestions,
+                promptService.buildDocumentSystemPrompt(),
+                batchCount -> promptService.buildDocumentUserPrompt(
+                        documentText, difficulty, batchCount, language),
+                true);
+    }
+
+    /** One long case study + CASE_STUDY_QUESTION_COUNT linked MCQs, from a topic. */
+    public AiCaseStudyResponse generateCaseStudy(String topic, String difficulty, String language) {
+        String retrievedContext = knowledgeRetriever.retrieveContext(topic);
+        String userPrompt = promptService.buildCaseStudyUserPrompt(
+                topic, null, difficulty, CASE_STUDY_QUESTION_COUNT, language, retrievedContext);
+        return runCaseStudy(topic, promptService.buildSystemPrompt(), userPrompt);
+    }
+
+    /** One long case study + CASE_STUDY_QUESTION_COUNT linked MCQs, from a verified document. */
+    public AiCaseStudyResponse generateCaseStudyFromDocument(String topicLabel, String documentText,
+                                                             String difficulty, String language) {
+        String userPrompt = promptService.buildCaseStudyUserPrompt(
+                topicLabel, documentText, difficulty, CASE_STUDY_QUESTION_COUNT, language, null);
+        return runCaseStudy(topicLabel, promptService.buildDocumentSystemPrompt(), userPrompt);
+    }
+
+    private AiCaseStudyResponse runCaseStudy(String topic, String systemPrompt, String userPrompt) {
+        long start = System.currentTimeMillis();
+        AiCaseStudyResponse result = callWithRetry("case study", topic, () -> {
+            AiCaseStudyResponse r = chatClient.prompt()
+                    .system(systemPrompt)
+                    .user(userPrompt)
+                    .call()
+                    .entity(AiCaseStudyResponse.class);
+            aiQuizValidator.validateCaseStudy(r, CASE_STUDY_QUESTION_COUNT);
+            checkFieldLengths(new AiQuizResponse(r.title(), r.topic(), null, r.questions()));
+            requireMax("case study", r.caseStudy(), MAX_CASE_STUDY_CHARS);
+            return r;
+        });
+        log.info("Case study generated in {} ms for topic '{}'", System.currentTimeMillis() - start, topic);
+        return result;
+    }
+
+    /** Shared batch loop: asks for questions in small batches and drops repeats across batches. */
+    private AiQuizResponse generateInBatches(String topic, String difficulty, int numberOfQuestions,
+                                             String systemPrompt, IntFunction<String> promptForBatch,
+                                             boolean groundedContextUsed) {
 
         List<AiQuestionResponse> allQuestions = new ArrayList<>();
         String title = null;
@@ -67,8 +126,7 @@ public class QuizAIService {
             int remaining = numberOfQuestions - allQuestions.size();
             int batchCount = Math.min(BATCH_SIZE, remaining);
 
-            String userPrompt = promptService.buildUserPrompt(
-                    topic, difficulty, batchCount, questionType, language, retrievedContext);
+            String userPrompt = promptForBatch.apply(batchCount);
 
             // Ask the model not to repeat questions from earlier batches.
             if (!allQuestions.isEmpty()) {
@@ -108,9 +166,9 @@ public class QuizAIService {
                 }
             }
 
-            log.info("Batch of {} done in {} ms for topic '{}' ({}/{} questions, {} duplicate(s) skipped, RAG context used: {})",
+            log.info("Batch of {} done in {} ms for topic '{}' ({}/{} questions, {} duplicate(s) skipped, grounded context used: {})",
                     batchCount, System.currentTimeMillis() - start, topic,
-                    allQuestions.size(), numberOfQuestions, skipped, !retrievedContext.isBlank());
+                    allQuestions.size(), numberOfQuestions, skipped, groundedContextUsed);
         }
 
         AiQuizResponse merged = new AiQuizResponse(title, quizTopic, quizDifficulty, allQuestions);

@@ -84,6 +84,7 @@ public class QuizSubmissionService {
 
             questionResults.add(new QuestionResultResponse(
                     question.getId(),
+                    question.getScenario(),
                     question.getQuestionText(),
                     selectedOption != null ? selectedOption.getOptionText() : null,
                     correctOption.getOptionText(),

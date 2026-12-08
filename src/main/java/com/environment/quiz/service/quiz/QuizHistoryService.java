@@ -73,6 +73,7 @@ public class QuizHistoryService {
 
         return new QuestionResultResponse(
                 answer.getQuestion().getId(),
+                answer.getQuestion().getScenario(),
                 answer.getQuestion().getQuestionText(),
                 answer.getSelectedOption() != null ? answer.getSelectedOption().getOptionText() : null,
                 correctOption.getOptionText(),
